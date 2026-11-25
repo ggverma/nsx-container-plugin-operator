@@ -28,11 +28,13 @@ administrative trust management.
    forced setting and uses the rollout path to preserve trust propagation.
 
 The NCP image must contain the nsxlib `NSXClusteredAPI.reload_ca_bundle` API
-and the NCP trust watcher. The release build should consume the corresponding
-nsxlib revision from its dependency mirror, validate the pair, and put the
-resulting image digest in the operator release configuration. The default
-allowlist is empty. Test the rollout fallback with the older image's CA
-selection before relying on staggered manager/VIP changes.
+and the NCP trust watcher. Partial-chain verification requires urllib3 2.0 or
+later and a Python runtime with OpenSSL partial-chain support. Confirm both
+in the built NCP image before adding its digest to the live-reload allowlist.
+The release build should consume the matching nsxlib revision from its
+dependency mirror and validate the pair. The default allowlist is empty.
+Test the rollout fallback with the older image's CA selection before relying
+on staggered manager/VIP changes.
 
 A trust-only edit updates the mounted bundle. Capable replicas poll the
 projection every five seconds by default. Kubernetes projection latency and
