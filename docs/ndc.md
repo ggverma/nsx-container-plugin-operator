@@ -46,9 +46,17 @@ Endpoints share the normal TLS trust bundle. The operator's additional
 After one manager moves from A to B, A stays trusted while another configured
 endpoint is bound to it. The already-rotated manager's next JWT must be signed
 by B. Endpoint signer bindings remain in the operator namespace.
-When two trusted self-signed leaves share a subject, NCP can retry the TLS
-handshake using reordered copies of that same trust set. Every attempt uses
-the normal certificate and hostname verifier before any NSX HTTP request.
+
+With live reload enabled, NCP uses OpenSSL partial-chain verification. An
+explicitly trusted leaf can terminate the chain even when another leaf has the
+same subject. Any intermediate CA in the shared bundle can also act as a trust
+anchor. Verification stops at that anchor, so it skips checks on issuers above
+it. Only include intermediate CAs you intend to trust as anchors. NCP keeps
+certificate and hostname checks enabled and explicitly clears OpenSSL's
+`VERIFY_X509_STRICT` flag in this mode.
+
+The operator still checks that CA-issued replacements chain to existing CA
+trust for compatibility with older NCP images that use rollout fallback.
 
 ## Observe progress
 
