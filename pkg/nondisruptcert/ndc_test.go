@@ -87,13 +87,15 @@ func jwt(t *testing.T, signer fixture, header, claims map[string]interface{}, ha
 
 func notification(t *testing.T, now time.Time, from, to fixture) string {
 	t.Helper()
-	return jwt(t, from, map[string]interface{}{"alg": "RS512", "kid": digest(from.cert.Raw)},
+	return jwt(t, from, map[string]interface{}{"alg": "RS512", "kid": TrustDigest(from.cert.Raw)},
 		map[string]interface{}{"sub": "TLS_CERT_CHANGE", "exp": now.Add(time.Minute).Unix(), "certificate_chain": string(to.pem)}, crypto.SHA512)
 }
 
 func TestVerifyNotification(t *testing.T) {
 	now := time.Unix(2000000000, 0)
 	a, b := leaf(t, now, 1, nil), leaf(t, now, 2, nil)
+	expiredLeaf := leaf(t, now.Add(-time.Hour-time.Second), 3, b.key)
+	futureLeaf := leaf(t, now.Add(time.Hour+time.Second), 4, b.key)
 	endpoint := "https://manager.example:443"
 	for _, tc := range []struct {
 		name, alg, kid, host string
@@ -106,7 +108,7 @@ func TestVerifyNotification(t *testing.T) {
 		{name: "RS384", alg: "RS384", hash: crypto.SHA384},
 		{name: "RS512", alg: "RS512", hash: crypto.SHA512},
 		{name: "forged", signer: b, want: errInvalidNotification},
-		{name: "wrong kid", kid: digest(b.cert.Raw), want: errInvalidNotification},
+		{name: "wrong kid", kid: TrustDigest(b.cert.Raw), want: errInvalidNotification},
 		{name: "wrong endpoint", host: "https://unrelated.example:443", want: errInvalidNotification},
 		{name: "none", alg: "none", want: errInvalidNotification},
 		{name: "algorithm mismatch", alg: "RS256", want: errInvalidNotification},
@@ -114,13 +116,16 @@ func TestVerifyNotification(t *testing.T) {
 		{name: "missing expiration", claims: map[string]interface{}{"exp": nil}, want: errInvalidNotification},
 		{name: "string expiration", claims: map[string]interface{}{"exp": "2000001000"}, want: errInvalidNotification},
 		{name: "future nbf", claims: map[string]interface{}{"nbf": now.Unix() + 1}, want: errInvalidNotification},
+		{name: "future iat", claims: map[string]interface{}{"iat": now.Unix() + 1}, want: errInvalidNotification},
+		{name: "expired server certificate", claims: map[string]interface{}{"certificate_chain": string(expiredLeaf.pem)}, want: errInvalidNotification},
+		{name: "future server certificate", claims: map[string]interface{}{"certificate_chain": string(futureLeaf.pem)}, want: errInvalidNotification},
 		{name: "invalid iat", claims: map[string]interface{}{"iat": []int{1}}, want: errInvalidNotification},
 		{name: "wrong subject", claims: map[string]interface{}{"sub": "other"}, want: errInvalidNotification},
 		{name: "malformed chain", claims: map[string]interface{}{"certificate_chain": string(b.pem) + "garbage"}, want: errInvalidNotification},
 		{name: "duplicate leaf", claims: map[string]interface{}{"certificate_chain": string(b.pem) + string(b.pem)}, want: errInvalidNotification},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			header := map[string]interface{}{"alg": "RS512", "kid": digest(a.cert.Raw)}
+			header := map[string]interface{}{"alg": "RS512", "kid": TrustDigest(a.cert.Raw)}
 			claims := map[string]interface{}{"sub": "TLS_CERT_CHANGE", "exp": now.Unix() + 20, "certificate_chain": string(b.pem)}
 			for key, value := range tc.claims {
 				if value == nil {
@@ -144,8 +149,8 @@ func TestVerifyNotification(t *testing.T) {
 			if tc.signer.key == nil {
 				tc.signer = a
 			}
-			chain, err := verifyNotification(jwt(t, tc.signer, header, claims, tc.hash), tc.host, a.cert, now)
-			if !errors.Is(err, tc.want) || err == nil && !bytes.Equal(chain[0].Raw, b.cert.Raw) {
+			notification, err := verifyNotification(jwt(t, tc.signer, header, claims, tc.hash), tc.host, a.cert, now)
+			if !errors.Is(err, tc.want) || err == nil && !bytes.Equal(notification.chain[0].Raw, b.cert.Raw) {
 				t.Fatalf("verification error %v, want %v", err, tc.want)
 			}
 		})
@@ -258,12 +263,12 @@ func TestStaggeredRotationAndReplay(t *testing.T) {
 	}
 	source := getSecret(t, ctx, client, key)
 	certs, err := parseCertificates(source.Data[TrustKey])
-	if err != nil || len(certs) != 2 || findLeaf(certs, digest(a.cert.Raw)) == nil || findLeaf(certs, digest(b.cert.Raw)) == nil {
+	if err != nil || len(certs) != 2 || findLeaf(certs, TrustDigest(a.cert.Raw)) == nil || findLeaf(certs, TrustDigest(b.cert.Raw)) == nil {
 		t.Fatal("shared trust did not preserve both endpoint leaves")
 	}
 	state, err := decodeState(source.Data[StateKey], source.Data[TrustKey], []string{manager, vip}, certs)
-	if err != nil || state.Endpoints[manager].LeafSHA256 != digest(b.cert.Raw) ||
-		state.Endpoints[vip].LeafSHA256 != digest(a.cert.Raw) {
+	if err != nil || state.Endpoints[manager].LeafSHA256 != TrustDigest(b.cert.Raw) ||
+		state.Endpoints[vip].LeafSHA256 != TrustDigest(a.cert.Raw) {
 		t.Fatalf("unexpected bindings: %+v %v", state.Endpoints, err)
 	}
 	if string(source.Data["tls.crt"]) != "client-cert" || string(source.Data["tls.key"]) != "client-key" ||
@@ -273,7 +278,7 @@ func TestStaggeredRotationAndReplay(t *testing.T) {
 
 	// The previous leaf remains usable wherever normal shared-bundle TLS
 	// verifies it, including the endpoint whose notification signer changed.
-	sharedRoots, _ := roots(source.Data[TrustKey])
+	sharedRoots := roots(certs)
 	if _, err := a.cert.Verify(x509.VerifyOptions{DNSName: endpointHost(manager), Roots: sharedRoots, CurrentTime: now}); err != nil {
 		t.Fatalf("shared TLS could not verify the retained leaf: %v", err)
 	}
@@ -292,7 +297,7 @@ func TestStaggeredRotationAndReplay(t *testing.T) {
 	}
 	source = getSecret(t, ctx, client, key)
 	certs, _ = parseCertificates(source.Data[TrustKey])
-	if len(certs) != 2 || findLeaf(certs, digest(a.cert.Raw)) != nil {
+	if len(certs) != 2 || findLeaf(certs, TrustDigest(a.cert.Raw)) != nil {
 		t.Fatal("shared superseded leaf was not removed after last dependency moved")
 	}
 }
@@ -331,18 +336,18 @@ func TestManualTrustWinsConflict(t *testing.T) {
 	source := getSecret(t, ctx, client, key)
 	certs, _ := parseCertificates(source.Data[TrustKey])
 	state, err := decodeState(source.Data[StateKey], source.Data[TrustKey], []string{manager, vip}, certs)
-	if err != nil || state.Endpoints[manager].LeafSHA256 != digest(manual.cert.Raw) {
+	if err != nil || state.Endpoints[manager].LeafSHA256 != TrustDigest(manual.cert.Raw) {
 		t.Fatalf("administrator baseline was not rebound: %+v %v", state, err)
 	}
 }
 
 func TestCanonicalEndpoints(t *testing.T) {
-	actual, err := endpoints(" HTTPS://MANAGER.Example/, [2001:0db8::1]:444 ")
+	actual, err := ParseEndpoints(" HTTPS://MANAGER.Example/, [2001:0db8::1]:444 ")
 	if err != nil || strings.Join(actual, ",") != "https://manager.example:443,https://[2001:db8::1]:444" {
 		t.Fatalf("invalid canonical endpoints: %v %v", actual, err)
 	}
 	for _, invalid := range []string{"http://host", "https://user@host", "host/path", "host?query", "host,HOST:443", "host:"} {
-		if _, err := endpoints(invalid); err == nil {
+		if _, err := ParseEndpoints(invalid); err == nil {
 			t.Fatalf("accepted invalid endpoint %s", invalid)
 		}
 	}
@@ -404,5 +409,86 @@ func TestMissingSourceIsNotRecoveredFromDownstream(t *testing.T) {
 	status, _, saved, _ := c.reconcile(ctx)
 	if saved || status.Reason != "SourceMissing" || !status.RecoveryRequired {
 		t.Fatalf("unexpected missing-source result: %+v", status)
+	}
+}
+
+func TestCandidateValidityAfterProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		leafOffset, elapsed time.Duration
+		startClaim          string
+		want                string
+	}{
+		{"JWT expires during TLS", 0, time.Minute, "", "ExpiredNotification"},
+		{"leaf expires during TLS", -time.Hour + 10*time.Second, 11 * time.Second, "", "InvalidNotification"},
+		{"clock rolls back before nbf", 0, -time.Second, "nbf", "InvalidNotification"},
+		{"clock rolls back before iat", 0, -time.Second, "iat", "InvalidNotification"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			now := time.Unix(2000000000, 0)
+			a := leaf(t, now, 1, nil)
+			b := leaf(t, now.Add(tc.leafOffset), 2, nil)
+			c, k8s, key, p := setupController(t, a.pem)
+			manager, vip := "https://manager.example:443", "https://vip.example:443"
+			p.peers[manager], p.peers[vip] = a, a
+			c.reconcile(ctx)
+			before := getSecret(t, ctx, k8s, key)
+			claims := map[string]interface{}{
+				"sub": "TLS_CERT_CHANGE", "exp": now.Add(time.Minute).Unix(), "certificate_chain": string(b.pem),
+			}
+			if tc.startClaim != "" {
+				claims[tc.startClaim] = now.Unix()
+			}
+			header := map[string]interface{}{"alg": "RS512", "kid": TrustDigest(a.cert.Raw)}
+			p.peers[manager], p.jwts[manager] = b, jwt(t, a, header, claims, crypto.SHA512)
+			reads := 0
+			p.beforeVerified = func() {
+				reads++
+				if reads == 3 {
+					c.now = func() time.Time { return now.Add(tc.elapsed) }
+				}
+			}
+			status, _, saved, _ := c.reconcile(ctx)
+			if saved || status.Reason != tc.want {
+				t.Fatalf("persisted expired candidate or wrong status: %+v", status)
+			}
+			if getSecret(t, ctx, k8s, key).ResourceVersion != before.ResourceVersion {
+				t.Fatal("expired candidate changed the source")
+			}
+		})
+	}
+}
+
+func TestCandidateCertificateLimit(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(2000000000, 0)
+	a, b := leaf(t, now, 1, nil), leaf(t, now, 2, nil)
+	c, k8s, key, p := setupController(t, bytes.Repeat(a.pem, maxCertificates))
+	manager, vip := "https://manager.example:443", "https://vip.example:443"
+	p.peers[manager], p.peers[vip] = a, a
+	c.reconcile(ctx)
+	before := getSecret(t, ctx, k8s, key)
+	p.peers[manager], p.jwts[manager] = b, notification(t, now, a, b)
+	status, _, saved, _ := c.reconcile(ctx)
+	if saved || status.Reason != "UnsupportedTrustMode" {
+		t.Fatalf("expected certificate count limit, got %+v", status)
+	}
+	if getSecret(t, ctx, k8s, key).ResourceVersion != before.ResourceVersion {
+		t.Fatal("oversized candidate changed source trust")
+	}
+}
+
+func TestJSONObjectRejectsDuplicateAndTrailingData(t *testing.T) {
+	for _, invalid := range []string{
+		`{"exp":1,"exp":2}`, `{"exp":1,"EXP":2}`,
+		`{} {}`, `{} true`, `{} ]`, `{"a":`, `[]`,
+	} {
+		if validateJSONObject([]byte(invalid)) == nil {
+			t.Errorf("accepted %q", invalid)
+		}
+	}
+	if err := validateJSONObject([]byte("{\"nested\": {\"a\": [1,2]}} \n\t")); err != nil {
+		t.Fatalf("rejected valid JSON followed by whitespace: %v", err)
 	}
 }

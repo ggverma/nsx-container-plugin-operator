@@ -4,6 +4,7 @@
 package node
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,11 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	nsxt "github.com/vmware/go-vmware-nsxt"
+	"github.com/vmware/nsx-container-plugin-operator/pkg/controller/statusmanager"
+	operatortypes "github.com/vmware/nsx-container-plugin-operator/pkg/types"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestGetNodeExternalIdByProviderId(t *testing.T) {
@@ -76,7 +82,7 @@ func TestGetNodeExternalIdByProviderId(t *testing.T) {
 	assert.Contains(t, err.Error(), "invalid provider ID")
 
 	// Case 3: Invalid provider ID - missing vsphere:// prefix with exactly 46 characters
-	_, err = getNodeExternalIdByProviderId(nsxClients, "test-node", "invalid://" + testUUID)
+	_, err = getNodeExternalIdByProviderId(nsxClients, "test-node", "invalid://"+testUUID)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "invalid provider ID")
 
@@ -85,4 +91,24 @@ func TestGetNodeExternalIdByProviderId(t *testing.T) {
 	_, err = getNodeExternalIdByProviderId(nsxClients, "test-node", nonExistentProviderID)
 	assert.Error(t, err)
 	assert.Contains(t, err.Error(), "no virtual machine matches provider ID")
+}
+
+// Node tagging must reject malformed NDC options and manager configuration
+// before constructing an authenticated client, just as the NDC controller does.
+func TestCreateNsxClientsRejectsInvalidConfiguration(t *testing.T) {
+	for _, config := range []string{
+		"[operator]\nndc_enabled=invalid\n[nsx_v3]\nnsx_api_managers=manager.example\n",
+		"[operator]\nndc_enabled=true\nndc_poll_interval=-1\n[nsx_v3]\nnsx_api_managers=manager.example\n",
+		"[nsx_v3]\nnsx_api_managers=manager.example,http://second.example\n",
+	} {
+		cm := &corev1.ConfigMap{
+			ObjectMeta: metav1.ObjectMeta{Name: operatortypes.ConfigMapName, Namespace: "operator"},
+			Data:       map[string]string{operatortypes.ConfigMapDataKey: config},
+		}
+		r := &ReconcileNode{reader: fake.NewClientBuilder().WithObjects(cm).Build(),
+			status: &statusmanager.StatusManager{OperatorNamespace: "operator"}}
+		clients, err := r.createNsxClients(context.Background())
+		assert.Error(t, err)
+		assert.Nil(t, clients)
+	}
 }

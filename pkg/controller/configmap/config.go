@@ -939,7 +939,7 @@ func configureTrustReload(configMap *corev1.ConfigMap, source *corev1.Secret, op
 	image := os.Getenv(operatortypes.NcpImageEnv)
 	supported := false
 	if strings.Contains(image, "@sha256:") {
-		for _, certified := range strings.FieldsFunc(os.Getenv("NDC_RELOAD_NCP_IMAGES"), func(r rune) bool { return r == ',' }) {
+		for _, certified := range strings.Split(os.Getenv("NDC_RELOAD_NCP_IMAGES"), ",") {
 			if strings.TrimSpace(certified) == image {
 				supported = true
 				break

@@ -174,7 +174,7 @@ func (c *Controller) config(ctx context.Context) (settings, error) {
 			return config, nil
 		}
 	}
-	config.endpoints, err = endpoints(section.Key("nsx_api_managers").String())
+	config.endpoints, err = ParseEndpoints(section.Key("nsx_api_managers").String())
 	return config, err
 }
 
@@ -199,7 +199,7 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 	}
 
 	bundle := secret.Data[TrustKey]
-	status.Generation = digest(bundle)
+	status.Generation = TrustDigest(bundle)
 	if len(bundle) == 0 {
 		status.Reason = "UnsupportedTrustMode"
 		if len(secret.Data[StateKey]) != 0 {
@@ -218,7 +218,7 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 		return status, interval, false, false
 	}
 	status.LastTransition = state.LastTransition
-	currentRoots, _ := roots(bundle)
+	currentRoots := roots(certs)
 	healthy := make(map[string]bool)
 	for _, endpoint := range config.endpoints {
 		peers, err := c.probe.VerifiedPeer(ctx, endpoint, currentRoots)
@@ -227,7 +227,7 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 		}
 		healthy[endpoint] = true
 		if _, present := state.Endpoints[endpoint]; !present {
-			fingerprint := digest(peers[0].Raw)
+			fingerprint := TrustDigest(peers[0].Raw)
 			if findLeaf(certs, fingerprint) != nil {
 				state.Endpoints[endpoint] = Binding{Mode: "leaf", LeafSHA256: fingerprint}
 			} else {
@@ -275,7 +275,7 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 			continue
 		}
 		signer := findLeaf(certs, binding.LeafSHA256)
-		chain, err := verifyNotification(token, endpoint, signer, c.now())
+		notification, err := verifyNotification(token, endpoint, signer, c.now())
 		if err != nil {
 			if errors.Is(err, errExpiredNotification) {
 				setIssue("ExpiredNotification", endpoint, !healthy[endpoint])
@@ -286,13 +286,13 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 			continue
 		}
 
-		leaf := chain[0]
-		newBundle := candidateBundle(certs, state, endpoint, leaf, config.endpoints)
-		if _, err := parseCertificates(newBundle); err != nil {
+		leaf := notification.chain[0]
+		candidate := candidateCertificates(certs, state, endpoint, leaf, config.endpoints)
+		if len(candidate) > maxCertificates {
 			setIssue("UnsupportedTrustMode", endpoint, !healthy[endpoint])
 			continue
 		}
-		pool, _ := roots(newBundle)
+		pool := roots(candidate)
 		peers, err := c.probe.VerifiedPeer(ctx, endpoint, pool)
 		if err != nil || len(peers) == 0 || !bytes.Equal(peers[0].Raw, leaf.Raw) {
 			setIssue("CandidatePending", endpoint, false)
@@ -303,7 +303,7 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 			setIssue("UnsupportedTrustMode", endpoint, !healthy[endpoint])
 			continue
 		}
-		if _, err := verifyNotification(token, endpoint, signer, c.now()); err != nil {
+		if err := notification.validAt(c.now()); err != nil {
 			if errors.Is(err, errExpiredNotification) {
 				setIssue("ExpiredNotification", endpoint, !healthy[endpoint])
 			} else {
@@ -311,10 +311,12 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 			}
 			continue
 		}
-		state.Endpoints[endpoint] = Binding{Mode: "leaf", LeafSHA256: digest(leaf.Raw)}
-		state.TrustDigest = digest(newBundle)
-		state.LastTransition = &Transition{Endpoint: endpoint, From: binding.LeafSHA256, To: digest(leaf.Raw), At: c.now().UTC()}
-		return c.save(ctx, config, &secret, state, newBundle, status, interval)
+		state.Endpoints[endpoint] = Binding{Mode: "leaf", LeafSHA256: TrustDigest(leaf.Raw)}
+		bundle = encodeCertificates(candidate)
+		state.TrustDigest = TrustDigest(bundle)
+		state.LastTransition = &Transition{Endpoint: endpoint, From: binding.LeafSHA256, To: TrustDigest(leaf.Raw), At: c.now().UTC()}
+		changed = true
+		break
 	}
 
 	data, err := json.Marshal(state)
@@ -332,6 +334,13 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 			return status, interval, false, true
 		}
 	}
+	if changed {
+		log.Info("Persisted NDC transition", "endpoint", state.LastTransition.Endpoint, "from", state.LastTransition.From,
+			"to", state.LastTransition.To, "generation", state.TrustDigest)
+		return Status{Reason: "PropagationPending", Endpoint: state.LastTransition.Endpoint,
+			Generation: state.TrustDigest, LastTransition: state.LastTransition}, interval, true, false
+	}
+
 	if status.Reason == "Ready" {
 		downstream := &corev1.Secret{}
 		if err := c.reader.Get(ctx, types.NamespacedName{Namespace: operatortypes.NsxNamespace, Name: operatortypes.NsxSecret}, downstream); err != nil ||
@@ -372,22 +381,6 @@ func supportedNCPChain(leaf *x509.Certificate, presented, existing []*x509.Certi
 func selfSigned(cert *x509.Certificate) bool {
 	return bytes.Equal(cert.RawSubject, cert.RawIssuer) &&
 		cert.CheckSignature(cert.SignatureAlgorithm, cert.RawTBSCertificate, cert.Signature) == nil
-}
-
-func (c *Controller) save(ctx context.Context, config settings, secret *corev1.Secret, state State,
-	bundle []byte, status Status, interval time.Duration) (Status, time.Duration, bool, bool) {
-	data, err := json.Marshal(state)
-	if err == nil {
-		err = c.commit(ctx, config, secret, bundle, data)
-	}
-	if err != nil {
-		status.Reason = "PersistFailed"
-		return status, interval, false, true
-	}
-	log.Info("Persisted NDC transition", "endpoint", state.LastTransition.Endpoint, "from", state.LastTransition.From,
-		"to", state.LastTransition.To, "generation", state.TrustDigest)
-	return Status{Reason: "PropagationPending", Endpoint: state.LastTransition.Endpoint,
-		Generation: state.TrustDigest, LastTransition: state.LastTransition}, interval, true, false
 }
 
 func (c *Controller) commit(ctx context.Context, config settings, source *corev1.Secret, bundle, data []byte) error {

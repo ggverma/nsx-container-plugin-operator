@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	operatortypes "github.com/vmware/nsx-container-plugin-operator/pkg/types"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -256,7 +258,7 @@ func NewFakeReconcileConfigMap() *ReconcileConfigMap {
 func TestConfigMapController_isNcpDeploymentChanged(t *testing.T) {
 	r := NewFakeReconcileConfigMap()
 	// NCP deployment not found case
-	ncpChanged, _ := r.isNcpDeploymentChanged(1, nil, nil, "")
+	ncpChanged, _, _ := r.isNcpDeploymentChanged(1, nil, nil, "")
 	assert.Equal(t, true, ncpChanged)
 
 	container := corev1.Container{Image: "fakeImage"}
@@ -291,21 +293,21 @@ func TestConfigMapController_isNcpDeploymentChanged(t *testing.T) {
 
 	// Image no change case
 	os.Setenv("NCP_IMAGE", "fakeImage")
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &ncpTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &ncpTolerations, "")
 	assert.Equal(t, false, ncpChanged)
 
 	// Replicas change case
-	ncpChanged, _ = r.isNcpDeploymentChanged(3, &ncpNodeSelector, &ncpTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(3, &ncpNodeSelector, &ncpTolerations, "")
 	assert.Equal(t, true, ncpChanged)
 
 	//Image change case
 	os.Setenv("NCP_IMAGE", "fakeNewImage")
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &ncpTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &ncpTolerations, "")
 	assert.Equal(t, true, ncpChanged)
 
 	// NodeSelector no change case
 	os.Setenv("NCP_IMAGE", "fakeImage")
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &ncpTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &ncpTolerations, "")
 	assert.Equal(t, false, ncpChanged)
 
 	// NodeSelector change case
@@ -313,17 +315,17 @@ func TestConfigMapController_isNcpDeploymentChanged(t *testing.T) {
 		"nodekey":  "master",
 		"nodekey1": "vm",
 	}
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &newNodeSelector, &ncpTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &newNodeSelector, &ncpTolerations, "")
 	assert.Equal(t, true, ncpChanged)
 
 	// NodeSelector change case when ncpNodeSelector passing empty []
 	emptyNodeSelector := map[string]string{}
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &emptyNodeSelector, &ncpTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &emptyNodeSelector, &ncpTolerations, "")
 	assert.Equal(t, true, ncpChanged)
 
 	// Node Tolerations no change case
 	os.Setenv("NCP_IMAGE", "fakeImage")
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &ncpTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &ncpTolerations, "")
 	assert.Equal(t, false, ncpChanged)
 
 	// Node Tolerations change case
@@ -335,12 +337,12 @@ func TestConfigMapController_isNcpDeploymentChanged(t *testing.T) {
 			Effect:   "NoEffect",
 		},
 	}
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &newTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &newTolerations, "")
 	assert.Equal(t, true, ncpChanged)
 
 	// Node Tolerations change case when passing empty []
 	var emptyTolerations []corev1.Toleration
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &emptyTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &emptyTolerations, "")
 	assert.Equal(t, true, ncpChanged)
 
 	// Node Tolerations no change case when tolerations passed by empty []
@@ -361,7 +363,7 @@ func TestConfigMapController_isNcpDeploymentChanged(t *testing.T) {
 	}
 
 	r.client.Update(context.TODO(), ncpDeployment)
-	ncpChanged, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &emptyTolerations, "")
+	ncpChanged, _, _ = r.isNcpDeploymentChanged(1, &ncpNodeSelector, &emptyTolerations, "")
 	assert.Equal(t, false, ncpChanged)
 
 }
@@ -498,4 +500,31 @@ func TestConfigMapController_isSecretChanged(t *testing.T) {
 	assert.True(t, secretChanged)
 	secretChanged, _ = isSecretChanged(mockSecret, lbSecret)
 	assert.True(t, secretChanged)
+}
+
+func TestTrustSecretObjectsRequiresRenderedDownstreamSecret(t *testing.T) {
+	source := &unstructured.Unstructured{}
+	source.SetKind("Secret")
+	source.SetName(operatortypes.NsxSecret)
+	source.SetNamespace(operatortypes.OperatorNamespace)
+
+	wrongKind := source.DeepCopy()
+	wrongKind.SetKind("ConfigMap")
+	wrongKind.SetNamespace(operatortypes.NsxNamespace)
+
+	lbSecret := source.DeepCopy()
+	lbSecret.SetName(operatortypes.LbSecret)
+	lbSecret.SetNamespace(operatortypes.NsxNamespace)
+
+	objs := []*unstructured.Unstructured{source, wrongKind, lbSecret}
+	selected, err := trustSecretObjects(objs)
+	require.ErrorContains(t, err, operatortypes.NsxNamespace+"/"+operatortypes.NsxSecret)
+	assert.Empty(t, selected)
+
+	downstream := source.DeepCopy()
+	downstream.SetNamespace(operatortypes.NsxNamespace)
+	selected, err = trustSecretObjects(append(objs, downstream))
+	require.NoError(t, err)
+	require.Len(t, selected, 1)
+	assert.Same(t, downstream, selected[0])
 }

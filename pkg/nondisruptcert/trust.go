@@ -10,7 +10,6 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
-	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -47,12 +46,14 @@ type State struct {
 	LastTransition  *Transition        `json:"lastTransition,omitempty"`
 }
 
-func digest(data []byte) string {
+// TrustDigest identifies the exact shared trust bytes consumed by clients.
+func TrustDigest(data []byte) string {
 	hash := sha256.Sum256(data)
 	return hex.EncodeToString(hash[:])
 }
 
-func endpoints(raw string) ([]string, error) {
+// ParseEndpoints validates and canonicalizes the configured HTTPS managers.
+func ParseEndpoints(raw string) ([]string, error) {
 	var result []string
 	seen := make(map[string]bool)
 	for _, value := range strings.Split(raw, ",") {
@@ -99,7 +100,7 @@ func endpoints(raw string) ([]string, error) {
 func endpointDigest(urls []string) string {
 	canonical := slices.Clone(urls)
 	slices.Sort(canonical)
-	return digest([]byte(strings.Join(canonical, "\n")))
+	return TrustDigest([]byte(strings.Join(canonical, "\n")))
 }
 
 func parseCertificates(data []byte) ([]*x509.Certificate, error) {
@@ -128,7 +129,7 @@ func parseCertificates(data []byte) ([]*x509.Certificate, error) {
 }
 
 func decodeState(data, bundle []byte, urls []string, certs []*x509.Certificate) (State, error) {
-	current := State{SchemaVersion: schemaVersion, TrustDigest: digest(bundle),
+	current := State{SchemaVersion: schemaVersion, TrustDigest: TrustDigest(bundle),
 		EndpointsDigest: endpointDigest(urls), Endpoints: make(map[string]Binding)}
 	if len(data) == 0 {
 		return current, nil
@@ -181,14 +182,14 @@ func endpointHost(endpoint string) string {
 
 func findLeaf(certs []*x509.Certificate, fingerprint string) *x509.Certificate {
 	for _, cert := range certs {
-		if !cert.IsCA && digest(cert.Raw) == fingerprint {
+		if !cert.IsCA && TrustDigest(cert.Raw) == fingerprint {
 			return cert
 		}
 	}
 	return nil
 }
 
-func candidateBundle(certs []*x509.Certificate, state State, endpoint string, leaf *x509.Certificate, urls []string) []byte {
+func candidateCertificates(certs []*x509.Certificate, state State, endpoint string, leaf *x509.Certificate, urls []string) []*x509.Certificate {
 	old := state.Endpoints[endpoint].LeafSHA256
 	keepOld := false
 	for _, url := range urls {
@@ -201,25 +202,33 @@ func candidateBundle(certs []*x509.Certificate, state State, endpoint string, le
 			break
 		}
 	}
-	var bundle []byte
+	var result []*x509.Certificate
 	found := false
 	for _, cert := range certs {
-		if !keepOld && digest(cert.Raw) == old {
+		if !keepOld && TrustDigest(cert.Raw) == old {
 			continue
 		}
 		found = found || bytes.Equal(cert.Raw, leaf.Raw)
-		bundle = append(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
+		result = append(result, cert)
 	}
 	if !found {
-		bundle = append(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})...)
+		result = append(result, leaf)
+	}
+	return result
+}
+
+func encodeCertificates(certs []*x509.Certificate) []byte {
+	var bundle []byte
+	for _, cert := range certs {
+		bundle = append(bundle, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})...)
 	}
 	return bundle
 }
 
-func roots(bundle []byte) (*x509.CertPool, error) {
+func roots(certs []*x509.Certificate) *x509.CertPool {
 	pool := x509.NewCertPool()
-	if !pool.AppendCertsFromPEM(bundle) {
-		return nil, fmt.Errorf("no trusted certificates")
+	for _, cert := range certs {
+		pool.AddCert(cert)
 	}
-	return pool, nil
+	return pool
 }

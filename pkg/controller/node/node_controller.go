@@ -20,6 +20,7 @@ import (
 
 	"github.com/vmware/nsx-container-plugin-operator/pkg/controller/sharedinfo"
 	"github.com/vmware/nsx-container-plugin-operator/pkg/controller/statusmanager"
+	"github.com/vmware/nsx-container-plugin-operator/pkg/nondisruptcert"
 	operatortypes "github.com/vmware/nsx-container-plugin-operator/pkg/types"
 	"github.com/vmware/vsphere-automation-sdk-go/runtime/core"
 	vspherelog "github.com/vmware/vsphere-automation-sdk-go/runtime/log"
@@ -304,15 +305,16 @@ func (r *ReconcileNode) createNsxClients(ctx context.Context) (*NsxClients, erro
 		return nil, err
 	}
 	nsx := cfg.Section("nsx_v3")
-	// Node tagging uses one manager. The NDC controller independently monitors all endpoints.
-	managerHost := strings.TrimSpace(strings.Split(nsx.Key("nsx_api_managers").Value(), ",")[0])
-	if !strings.Contains(managerHost, "://") {
-		managerHost = "https://" + managerHost
+	options, err := nondisruptcert.ReadOptions(cfg)
+	if err != nil {
+		return nil, err
 	}
-	endpoint, err := url.Parse(managerHost)
-	if err != nil || endpoint.Scheme != "https" || endpoint.Host == "" || endpoint.User != nil {
-		return nil, errors.New("invalid NSX manager endpoint")
+	// Node tagging uses one manager; validate the same endpoint set as NDC.
+	managers, err := nondisruptcert.ParseEndpoints(nsx.Key("nsx_api_managers").Value())
+	if err != nil {
+		return nil, err
 	}
+	endpoint, _ := url.Parse(managers[0])
 	user := nsx.Key("nsx_api_user").Value()
 	password := nsx.Key("nsx_api_password").Value()
 	insecure := nsx.Key("insecure").MustBool(false)
@@ -323,10 +325,10 @@ func (r *ReconcileNode) createNsxClients(ctx context.Context) (*NsxClients, erro
 	if err != nil && !k8serrors.IsNotFound(err) {
 		return nil, err
 	}
-	if k8serrors.IsNotFound(err) && cfg.Section("operator").Key("ndc_enabled").MustBool(false) {
+	if k8serrors.IsNotFound(err) && options.Enabled {
 		return nil, errors.New("NSX source Secret missing")
 	}
-	certData, keyData, caData := source.Data["tls.crt"], source.Data["tls.key"], source.Data["tls.ca"]
+	certData, keyData, caData := source.Data["tls.crt"], source.Data["tls.key"], source.Data[nondisruptcert.TrustKey]
 	if len(certData) == 0 {
 		if user == "" {
 			return nil, errors.New("no credentials for NSX authentication supplied")
@@ -347,8 +349,7 @@ func (r *ReconcileNode) createNsxClients(ctx context.Context) (*NsxClients, erro
 		TLSClientConfig: tlsConfig,
 	}
 	httpClient := &http.Client{Transport: transport}
-	ndcEnabled := cfg.Section("operator").Key("ndc_enabled").MustBool(false)
-	if wake := r.sharedInfo.RequestNDCProbe; wake != nil && !insecure && ndcEnabled {
+	if wake := r.sharedInfo.RequestNDCProbe; wake != nil && !insecure && options.Enabled {
 		httpClient.Transport = &nsxTransport{Transport: transport, requestProbe: wake}
 	}
 	nsxClients.PolicyHTTPClient = httpClient

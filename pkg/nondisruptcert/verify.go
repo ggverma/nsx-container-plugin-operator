@@ -10,6 +10,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"strconv"
 	"strings"
 	"time"
@@ -55,7 +56,10 @@ func validateJSONObject(raw []byte) error {
 		}
 	}
 	token, err = decoder.Token()
-	if err != nil || token != json.Delim('}') || !json.Valid(raw) {
+	if err != nil || token != json.Delim('}') {
+		return errInvalidNotification
+	}
+	if _, err := decoder.Token(); err != io.EOF {
 		return errInvalidNotification
 	}
 	return nil
@@ -69,7 +73,29 @@ func numericTime(value json.RawMessage) (int64, bool) {
 	return number, err == nil && number > 0
 }
 
-func verifyNotification(token, endpoint string, signer *x509.Certificate, now time.Time) ([]*x509.Certificate, error) {
+type verifiedNotification struct {
+	chain     []*x509.Certificate
+	startsAt  int64
+	expiresAt int64
+}
+
+// validAt checks notification and certificate dates before and after candidate TLS.
+func (n *verifiedNotification) validAt(now time.Time) error {
+	if now.Unix() >= n.expiresAt {
+		return errExpiredNotification
+	}
+	if n.startsAt != 0 && now.Unix() < n.startsAt {
+		return errInvalidNotification
+	}
+	for _, cert := range n.chain {
+		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+			return errInvalidNotification
+		}
+	}
+	return nil
+}
+
+func verifyNotification(token, endpoint string, signer *x509.Certificate, now time.Time) (*verifiedNotification, error) {
 	segments := strings.SplitN(token, ".", 4)
 	if len(segments) != 3 || len(token) > maxResponseSize || len(segments[0]) > 4096 || len(segments[2]) > 2048 || signer == nil {
 		return nil, errInvalidNotification
@@ -80,7 +106,7 @@ func verifyNotification(token, endpoint string, signer *x509.Certificate, now ti
 	}
 	var algorithm, kid string
 	if json.Unmarshal(header["alg"], &algorithm) != nil ||
-		json.Unmarshal(header["kid"], &kid) != nil || kid != digest(signer.Raw) {
+		json.Unmarshal(header["kid"], &kid) != nil || kid != TrustDigest(signer.Raw) {
 		return nil, errInvalidNotification
 	}
 	for name := range header {
@@ -127,31 +153,34 @@ func verifyNotification(token, endpoint string, signer *x509.Certificate, now ti
 	if !ok {
 		return nil, errInvalidNotification
 	}
-	if now.Unix() >= exp {
-		return nil, errExpiredNotification
-	}
+	var startsAt int64
 	for _, field := range []json.RawMessage{claims["nbf"], claims["iat"]} {
 		if len(field) == 0 {
 			continue
 		}
 		value, ok := numericTime(field)
-		if !ok || value > now.Unix() || value >= exp {
+		if !ok || value >= exp {
 			return nil, errInvalidNotification
 		}
+		startsAt = max(startsAt, value)
 	}
 	var chainPEM string
 	if json.Unmarshal(claims["certificate_chain"], &chainPEM) != nil || len(chainPEM) > maxChainSize {
 		return nil, errInvalidNotification
 	}
 	chain, err := parseCertificates([]byte(chainPEM))
-	if err != nil || !validServerChain(chain, endpointHost(endpoint), now) ||
+	if err != nil || !validServerChain(chain, endpointHost(endpoint)) ||
 		bytes.Equal(chain[0].Raw, signer.Raw) {
 		return nil, errInvalidNotification
 	}
-	return chain, nil
+	notification := &verifiedNotification{chain: chain, startsAt: startsAt, expiresAt: exp}
+	if err := notification.validAt(now); err != nil {
+		return nil, err
+	}
+	return notification, nil
 }
 
-func validServerChain(chain []*x509.Certificate, host string, now time.Time) bool {
+func validServerChain(chain []*x509.Certificate, host string) bool {
 	leaf := chain[0]
 	if leaf.IsCA || leaf.VerifyHostname(host) != nil {
 		return false
@@ -172,10 +201,11 @@ func validServerChain(chain []*x509.Certificate, host string, now time.Time) boo
 	}
 	seen := make(map[string]bool)
 	for i, cert := range chain {
-		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) || seen[digest(cert.Raw)] {
+		fingerprint := TrustDigest(cert.Raw)
+		if seen[fingerprint] {
 			return false
 		}
-		seen[digest(cert.Raw)] = true
+		seen[fingerprint] = true
 		if i > 0 && (!bytes.Equal(chain[i-1].RawIssuer, cert.RawSubject) || chain[i-1].CheckSignatureFrom(cert) != nil) {
 			return false
 		}

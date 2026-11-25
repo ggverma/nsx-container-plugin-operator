@@ -6,7 +6,6 @@ package configmap
 import (
 	"bytes"
 	"context"
-	"crypto/sha256"
 	"fmt"
 	"os"
 	"reflect"
@@ -19,6 +18,7 @@ import (
 	operatorv1 "github.com/vmware/nsx-container-plugin-operator/pkg/apis/operator/v1"
 	"github.com/vmware/nsx-container-plugin-operator/pkg/controller/sharedinfo"
 	"github.com/vmware/nsx-container-plugin-operator/pkg/controller/statusmanager"
+	"github.com/vmware/nsx-container-plugin-operator/pkg/nondisruptcert"
 	operatortypes "github.com/vmware/nsx-container-plugin-operator/pkg/types"
 	k8sutil "github.com/vmware/nsx-container-plugin-operator/pkg/util/k8s"
 	appsv1 "k8s.io/api/apps/v1"
@@ -366,8 +366,8 @@ func (r *ReconcileConfigMap) Reconcile(ctx context.Context, request reconcile.Re
 			// last downstream generation in place until a new source exists.
 			return reconcile.Result{}, nil
 		}
-		if ndcEnabled && !liveReload && len(opNsxSecret.Data["tls.ca"]) > 0 {
-			rolloutGeneration = fmt.Sprintf("%x", sha256.Sum256(opNsxSecret.Data["tls.ca"]))
+		if ndcEnabled && !liveReload && len(opNsxSecret.Data[nondisruptcert.TrustKey]) > 0 {
+			rolloutGeneration = nondisruptcert.TrustDigest(opNsxSecret.Data[nondisruptcert.TrustKey])
 		}
 	}
 
@@ -427,27 +427,15 @@ func (r *ReconcileConfigMap) Reconcile(ctx context.Context, request reconcile.Re
 	if err != nil {
 		return reconcile.Result{}, err
 	}
+	trustOnlyUpdate := false
 	if !needChange.ncp {
 		var trustOnly bool
 		trustOnly, needChange.ncp, err = r.secretChanges(opNsxSecret, opLbSecret)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
-		if trustOnly && liveReload {
-			// Propagate only the rendered Secret on the trust-only path. In
-			// particular, do not reapply the pod template with SSA.
-			for _, obj := range objs {
-				if obj.GetKind() == "Secret" && obj.GetName() == operatortypes.NsxSecret && obj.GetNamespace() == operatortypes.NsxNamespace {
-					if err := r.setControllerReference(r, networkConfig, obj); err != nil {
-						return reconcile.Result{}, err
-					}
-					if err := r.client.Apply(ctx, client.ApplyConfigurationFromUnstructured(obj), client.FieldOwner("nsx-ncp-operator"), client.ForceOwnership); err != nil {
-						return reconcile.Result{}, err
-					}
-					break
-				}
-			}
-		} else if trustOnly && rolloutGeneration == "" {
+		trustOnlyUpdate = trustOnly && liveReload
+		if trustOnly && !liveReload && rolloutGeneration == "" {
 			needChange.ncp = true
 		}
 	}
@@ -466,14 +454,15 @@ func (r *ReconcileConfigMap) Reconcile(ctx context.Context, request reconcile.Re
 		log.Info("nsx-node-agent and nsx-ncp-bootstrap DaemonSet changed")
 	}
 
-	ncpDeploymentChanged := false
+	var ncpDeployment *appsv1.Deployment
 	if !needChange.ncp && !needChange.agent && !needChange.bootstrap {
-		// Check if NCP_IMAGE or nsx-ncp replicas changed
-		anyMonitoredResDeleted, err := r.isAnyMonitoredNCPResDeleted()
+		// Check for absent DaemonSets, then compare the live NCP Deployment.
+		anyMonitoredResDeleted, err := r.isAnyMonitoredDaemonSetDeleted()
 		if err != nil {
 			return reconcile.Result{Requeue: true}, err
 		} else if !anyMonitoredResDeleted {
-			ncpDeploymentChanged, err = r.isNcpDeploymentChanged(ncpReplicas, &ncpNodeSelector, &ncpTolerations, rolloutGeneration)
+			var ncpDeploymentChanged bool
+			ncpDeploymentChanged, ncpDeployment, err = r.isNcpDeploymentChanged(ncpReplicas, &ncpNodeSelector, &ncpTolerations, rolloutGeneration)
 			if err != nil {
 				return reconcile.Result{Requeue: true}, err
 			}
@@ -485,20 +474,26 @@ func (r *ReconcileConfigMap) Reconcile(ctx context.Context, request reconcile.Re
 			}
 
 			if !ncpDeploymentChanged && !nsxNodeAgentDsChanged {
-				// Check if network config status must be updated
-				if networkConfigChanged {
-					err = updateNetworkStatus(ctx, networkConfig, instance, r)
+				if trustOnlyUpdate {
+					// Apply only the downstream Secret for a trust-only live reload.
+					objs, err = trustSecretObjects(objs)
 					if err != nil {
-						r.status.SetDegraded(statusmanager.ClusterConfig, "UpdateNetworkStatusError",
-							fmt.Sprintf("Failed to update network status: %v", err))
+						r.status.SetDegraded(statusmanager.OperatorConfig, "RenderConfigError", err.Error())
 						return reconcile.Result{}, err
 					}
+				} else {
+					if networkConfigChanged {
+						err = updateNetworkStatus(ctx, networkConfig, instance, r)
+						if err != nil {
+							r.status.SetDegraded(statusmanager.ClusterConfig, "UpdateNetworkStatusError",
+								fmt.Sprintf("Failed to update network status: %v", err))
+							return reconcile.Result{}, err
+						}
+					}
+					r.status.SetNotDegraded(statusmanager.ClusterConfig)
+					r.status.SetNotDegraded(statusmanager.OperatorConfig)
+					return reconcile.Result{}, nil
 				}
-				r.status.SetNotDegraded(statusmanager.ClusterConfig)
-				r.status.SetNotDegraded(statusmanager.OperatorConfig)
-
-				// There is no any changes to apply
-				return reconcile.Result{}, nil
 			}
 		}
 	}
@@ -528,10 +523,12 @@ func (r *ReconcileConfigMap) Reconcile(ctx context.Context, request reconcile.Re
 			if !needChange.ncp {
 				// Retain our previously applied rollout annotation when SSA
 				// reconciles an unrelated object or a new trust generation.
-				current := &appsv1.Deployment{}
-				err := r.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, current)
-				if err != nil && !apierrors.IsNotFound(err) {
-					return reconcile.Result{}, err
+				current := ncpDeployment
+				if current == nil {
+					current = &appsv1.Deployment{}
+					if err := r.client.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, current); err != nil && !apierrors.IsNotFound(err) {
+						return reconcile.Result{}, err
+					}
 				}
 				if existing := current.Spec.Template.Annotations["updateTimeStamp"]; existing != "" {
 					if err := unstructured.SetNestedField(obj.Object, existing, "spec", "template", "metadata", "annotations", "updateTimeStamp"); err != nil {
@@ -723,11 +720,10 @@ func (r *ReconcileConfigMap) updateSharedInfoWithNsxNcpResources(objs []*unstruc
 	log.Info("Updated shared info with Nsx Ncp Resources")
 }
 
-func (r *ReconcileConfigMap) isAnyMonitoredNCPResDeleted() (bool, error) {
+func (r *ReconcileConfigMap) isAnyMonitoredDaemonSetDeleted() (bool, error) {
 	monitoredResNames := []string{
 		operatortypes.NsxNodeAgentDsName,
 		operatortypes.NsxNcpBootstrapDsName,
-		operatortypes.NsxNcpDeploymentName,
 	}
 	for _, monitoredResName := range monitoredResNames {
 		resExists, err := operatortypes.CheckIfNCPK8sResourceExists(
@@ -747,18 +743,18 @@ const ndcRolloutAnnotation = "nsx.vmware.com/ndc-rollout-generation"
 
 func (r *ReconcileConfigMap) isNcpDeploymentChanged(ncpReplicas int32,
 	ncpNodeSelector *map[string]string, ncpTolerations *[]corev1.Toleration, rolloutGeneration string,
-) (bool, error) {
+) (bool, *appsv1.Deployment, error) {
 	ncpDeployment := &appsv1.Deployment{}
 	err := r.client.Get(context.TODO(), types.NamespacedName{Namespace: operatortypes.NsxNamespace, Name: operatortypes.NsxNcpDeploymentName},
 		ncpDeployment)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
-			return true, nil
+			return true, ncpDeployment, nil
 		}
-		return false, err
+		return false, nil, err
 	}
 	if ncpDeployment.Spec.Template.Annotations[ndcRolloutAnnotation] != rolloutGeneration {
-		return true, nil
+		return true, ncpDeployment, nil
 	}
 	prevImage := ncpDeployment.Spec.Template.Spec.Containers[0].Image
 	currImage := os.Getenv(operatortypes.NcpImageEnv)
@@ -777,9 +773,9 @@ func (r *ReconcileConfigMap) isNcpDeploymentChanged(ncpReplicas int32,
 
 	if prevImage != currImage || ncpReplicas != *ncpDeployment.Spec.Replicas ||
 		!isNodeSelectorEqual || !isTolerationsEqual {
-		return true, nil
+		return true, ncpDeployment, nil
 	}
-	return false, nil
+	return false, ncpDeployment, nil
 }
 
 func (r *ReconcileConfigMap) isNsxNodeAgentDsChanged(nsxNodeAgentDsTolerations *[]corev1.Toleration) (bool, error) {
@@ -816,7 +812,7 @@ func (r *ReconcileConfigMap) secretChanges(opNsxSecret, opLbSecret *corev1.Secre
 	if compareKey(opNsxSecret, downstream, "tls.crt") || compareKey(opNsxSecret, downstream, "tls.key") {
 		return false, true, nil
 	}
-	caChanged := compareKey(opNsxSecret, downstream, "tls.ca")
+	caChanged := compareKey(opNsxSecret, downstream, nondisruptcert.TrustKey)
 	lb := &corev1.Secret{}
 	if err := r.client.Get(context.TODO(), types.NamespacedName{Namespace: operatortypes.NsxNamespace, Name: operatortypes.LbSecret}, lb); err != nil && !apierrors.IsNotFound(err) {
 		return false, true, err
@@ -848,5 +844,15 @@ func secretNotEqual(s1 *corev1.Secret, s2 *corev1.Secret) bool {
 	if s2 == nil {
 		s2 = &corev1.Secret{}
 	}
-	return compareKey(s1, s2, "tls.crt") || compareKey(s1, s2, "tls.key") || compareKey(s1, s2, "tls.ca")
+	return compareKey(s1, s2, "tls.crt") || compareKey(s1, s2, "tls.key") || compareKey(s1, s2, nondisruptcert.TrustKey)
+}
+
+// trustSecretObjects narrows a live trust-only update to the operand Secret.
+func trustSecretObjects(objs []*unstructured.Unstructured) ([]*unstructured.Unstructured, error) {
+	for _, obj := range objs {
+		if obj.GetKind() == "Secret" && obj.GetName() == operatortypes.NsxSecret && obj.GetNamespace() == operatortypes.NsxNamespace {
+			return []*unstructured.Unstructured{obj}, nil
+		}
+	}
+	return nil, fmt.Errorf("rendered manifests lack trust Secret %s/%s", operatortypes.NsxNamespace, operatortypes.NsxSecret)
 }
