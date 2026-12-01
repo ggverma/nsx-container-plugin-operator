@@ -15,10 +15,13 @@ import (
 )
 
 const (
-	maxResponseSize  = 1 << 20
-	requestTimeout   = 15 * time.Second
-	connectTimeout   = 5 * time.Second
-	notificationPath = "/api/v1/certificate-management/certificate-bundle"
+	maxResponseSize = 1 << 20
+	requestTimeout  = 15 * time.Second
+	connectTimeout  = 5 * time.Second
+	// NSX's reverse proxy exempts this path from authentication and forwards
+	// it to the API. The /api/v1/... form of the same API requires
+	// credentials and answers an unauthenticated probe with 403.
+	notificationPath = "/certificate-management/certificate-bundle"
 )
 
 var (

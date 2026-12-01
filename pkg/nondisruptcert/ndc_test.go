@@ -163,8 +163,8 @@ func TestProbeIsolation(t *testing.T) {
 	var hits int
 	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits++
-		if r.URL.Path != notificationPath {
-			t.Error("NDC probe followed a redirect")
+		if r.URL.Path != "/certificate-management/certificate-bundle" {
+			t.Errorf("NDC probe requested %q, not NSX's unauthenticated NDC path", r.URL.Path)
 		}
 		if r.Header.Get("Authorization") != "" || r.Header.Get("Cookie") != "" || len(r.TLS.PeerCertificates) != 0 {
 			t.Error("NDC probe sent credentials")
