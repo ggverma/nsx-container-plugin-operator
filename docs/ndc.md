@@ -7,12 +7,21 @@ A CA-issued renewal that still chains to existing trust needs no bundle
 update. Thumbprint-only installations and CA root replacement require
 administrative trust management.
 
+## NSX endpoints and TLS
+
+With TLS verification enabled, the operator and NCP use a supplied `tls.ca`
+to verify NSX for both password and client-certificate authentication. NSX
+certificates must include a subject alternative name (SAN) matching each
+hostname or IP address used by the operator. A common name alone is
+insufficient for the operator's Go TLS client.
+
+Node tagging validates the entire `nsx_api_managers` list. Remove trailing
+commas, path suffixes, `http://` schemes and duplicate entries, including
+equivalent names such as `manager.example` and `manager.example:443`.
+
 ## Enable rotation and live reload
 
-1. Use an NDC-capable operator image and the matching OpenShift manifests. The
-   operator needs its namespaced `nsx-ncp-operator-lock` Lease for leadership.
-   Keep the Lease RBAC in the operator namespace when customizing
-   `WATCH_NAMESPACE`.
+1. Use an NDC-capable operator image and the matching OpenShift manifests.
 2. Ensure the operator namespace's `nsx-secret` has a `tls.ca` PEM bundle that
    verifies every configured manager and VIP. Start while TLS is working so the
    operator can associate each explicitly supplied leaf with its endpoint.
@@ -57,18 +66,32 @@ it. Only include intermediate CAs you intend to trust as anchors. NCP keeps
 certificate and hostname checks enabled and explicitly clears OpenSSL's
 `VERIFY_X509_STRICT` flag in this mode.
 
-The operator still checks that CA-issued replacements chain to existing CA
-trust for compatibility with older NCP images that use rollout fallback.
+With a certified live-reload image, a verified CA-issued replacement can
+become the new trust anchor when the bundle contains only the old leaf. The
+rollout path still requires that the replacement chain to existing CA trust.
+
+Use consecutive PEM CERTIFICATE blocks in `tls.ca`, with only whitespace
+between blocks. If no usable bundle arrives within five minutes of client
+initialization, NCP fails startup and logs the trust loader's reason.
 
 ## Observe progress
 
 Inspect the `NSXCertificateRotationReady` condition on
-`clusteroperator/nsx-ncp`. It includes the source trust generation and, when
+`clusteroperator/nsx-ncp` and the `ncp-install` CR. When NDC is disabled,
+both omit the condition. The condition includes the source trust generation and, when
 available, the last persisted transition. `PropagationPending` indicates that
 the downstream Secret has yet to catch up. `Ready` indicates observed
 downstream trust and a successful credential-free TLS check. To observe NCP
 reload, query `http://127.0.0.1:8086/trustz` from each replica's host network
 namespace for its loaded generation and reload status.
+An unexpected reload error returns HTTP 503 with reason `InternalError`.
+The monitor retries on the next poll.
+
+When the authoritative Secret is missing while NDC is enabled,
+the operator reports `Degraded=True` with reason `NDCSourceMissing`.
+It preserves the last applied configuration and resumes reconciliation
+when the Secret is restored.
+
 Check verified NSX connectivity and ongoing network reconciliation separately.
 
 Common recovery reasons include `SourceMissing`, `InvalidSource`,
@@ -119,7 +142,8 @@ change. Disabling NDC stops probing while retaining the source bundle.
 
 Certify the operator, NCP image, and NSX versions together on an
 operator-managed OpenShift cluster. Exercise manager/VIP staggering, A→B→C,
-operator leader and NCP replacement, Kubernetes API outages, expired or
+operator and NCP replacement, overlapping operator pods during a rollout,
+Kubernetes API outages, expired or
 missing notification recovery, trust-only changes, older image rollout,
 standby promotion, and newly created pod connectivity. Record the image
 digests, NSX version, and measured recovery time in the release test results.

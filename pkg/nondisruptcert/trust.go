@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"encoding/pem"
 	"errors"
+	"fmt"
 	"net"
 	"net/netip"
 	"net/url"
@@ -56,7 +57,7 @@ func TrustDigest(data []byte) string {
 func ParseEndpoints(raw string) ([]string, error) {
 	var result []string
 	seen := make(map[string]bool)
-	for _, value := range strings.Split(raw, ",") {
+	for index, value := range strings.Split(raw, ",") {
 		value = strings.TrimSpace(value)
 		if !strings.Contains(value, "://") {
 			value = "https://" + value
@@ -65,31 +66,31 @@ func ParseEndpoints(raw string) ([]string, error) {
 		if err != nil || !strings.EqualFold(u.Scheme, "https") || u.Hostname() == "" ||
 			u.User != nil || u.Opaque != "" || u.ForceQuery || u.RawQuery != "" ||
 			u.Fragment != "" || strings.Contains(value, "#") || (u.Path != "" && u.Path != "/") || u.RawPath != "" {
-			return nil, errors.New("invalid HTTPS manager endpoint")
+			return nil, fmt.Errorf("nsx_api_managers entry %d: invalid HTTPS manager endpoint", index+1)
 		}
 		host := strings.ToLower(u.Hostname())
 		if ip, err := netip.ParseAddr(host); err == nil {
 			if ip.Zone() != "" {
-				return nil, errors.New("scoped manager address")
+				return nil, fmt.Errorf("nsx_api_managers entry %d: scoped manager address", index+1)
 			}
 			host = ip.String()
 		} else if strings.ContainsAny(host, ":%[]") {
-			return nil, errors.New("invalid manager address")
+			return nil, fmt.Errorf("nsx_api_managers entry %d: invalid manager address", index+1)
 		}
 		port := u.Port()
 		if port == "" {
 			if strings.HasSuffix(u.Host, ":") {
-				return nil, errors.New("empty manager port")
+				return nil, fmt.Errorf("nsx_api_managers entry %d: empty manager port", index+1)
 			}
 			port = "443"
 		}
 		number, err := strconv.ParseUint(port, 10, 16)
 		if err != nil || number == 0 {
-			return nil, errors.New("invalid manager port")
+			return nil, fmt.Errorf("nsx_api_managers entry %d: invalid manager port", index+1)
 		}
 		endpoint := "https://" + net.JoinHostPort(host, strconv.FormatUint(number, 10))
 		if seen[endpoint] {
-			return nil, errors.New("duplicate manager endpoint")
+			return nil, fmt.Errorf("nsx_api_managers entry %d: duplicate manager endpoint", index+1)
 		}
 		seen[endpoint] = true
 		result = append(result, endpoint)

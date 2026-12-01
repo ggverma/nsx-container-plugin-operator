@@ -157,6 +157,20 @@ func TestVerifyNotification(t *testing.T) {
 	}
 }
 
+func TestNotificationURLOmitsDefaultPort(t *testing.T) {
+	for endpoint, want := range map[string]string{
+		"https://nsx.example:443":     "https://nsx.example/certificate-management/certificate-bundle",
+		"https://192.0.2.10:443":      "https://192.0.2.10/certificate-management/certificate-bundle",
+		"https://[2001:db8::443]:443": "https://[2001:db8::443]/certificate-management/certificate-bundle",
+		"https://nsx.example:8443":    "https://nsx.example:8443/certificate-management/certificate-bundle",
+		"https://nsx.example:1443":    "https://nsx.example:1443/certificate-management/certificate-bundle",
+	} {
+		if got := notificationURL(endpoint); got != want {
+			t.Errorf("notificationURL(%q) = %q, want %q", endpoint, got, want)
+		}
+	}
+}
+
 func TestProbeIsolation(t *testing.T) {
 	t.Setenv("HTTPS_PROXY", "http://127.0.0.1:1")
 	t.Setenv("HTTP_PROXY", "http://127.0.0.1:1")
@@ -341,6 +355,146 @@ func TestManualTrustWinsConflict(t *testing.T) {
 	}
 }
 
+func TestConcurrentOperatorsDoNotLoseUpdates(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(2000000000, 0)
+	a, b, c := leaf(t, now, 1, nil), leaf(t, now, 2, nil), leaf(t, now, 3, nil)
+	first, kube, key, firstProbe := setupController(t, a.pem)
+	manager, vip := "https://manager.example:443", "https://vip.example:443"
+	firstProbe.peers[manager], firstProbe.peers[vip] = a, a
+	first.reconcile(ctx)
+	if source := getSecret(t, ctx, kube, key); len(source.Data[StateKey]) == 0 {
+		t.Fatal("could not persist the initial endpoint bindings")
+	}
+	second := New(kube, kube, key.Namespace, func(Status) {})
+	second.now = first.now
+	second.probe = &fakeProbe{
+		peers: map[string]fixture{manager: a, vip: c},
+		jwts:  map[string]string{vip: notification(t, now, a, c)},
+	}
+
+	firstProbe.peers[manager], firstProbe.jwts[manager] = b, notification(t, now, a, b)
+	reads := 0
+	firstProbe.beforeVerified = func() {
+		reads++
+		if reads == 3 { // The first operator has read the Secret and is verifying its candidate.
+			if status, _, saved, _ := second.reconcile(ctx); !saved {
+				t.Fatalf("second operator did not persist the VIP rotation: %+v", status)
+			}
+		}
+	}
+	if status, _, saved, transient := first.reconcile(ctx); saved || !transient || status.Reason != "PersistFailed" {
+		t.Fatalf("expected a retryable conflict, got %+v", status)
+	}
+
+	firstProbe.beforeVerified = nil
+	firstProbe.peers[vip] = c
+	if status, _, saved, _ := first.reconcile(ctx); !saved {
+		t.Fatalf("first operator did not retry with current trust: %+v", status)
+	}
+	source := getSecret(t, ctx, kube, key)
+	certs, err := parseCertificates(source.Data[TrustKey])
+	if err != nil || len(certs) != 2 || findLeaf(certs, TrustDigest(b.cert.Raw)) == nil ||
+		findLeaf(certs, TrustDigest(c.cert.Raw)) == nil {
+		t.Fatalf("expected both rotations and no superseded leaf, got %d certificates: %v", len(certs), err)
+	}
+	state, err := decodeState(source.Data[StateKey], source.Data[TrustKey], []string{manager, vip}, certs)
+	if err != nil || state.Endpoints[manager].LeafSHA256 != TrustDigest(b.cert.Raw) ||
+		state.Endpoints[vip].LeafSHA256 != TrustDigest(c.cert.Raw) {
+		t.Fatalf("incorrect endpoint bindings after retry: %+v, %v", state, err)
+	}
+}
+
+func TestPinnedCAIssuedLeafRenewal(t *testing.T) {
+	ctx := context.Background()
+	now := time.Unix(2000000000, 0)
+	rootA := testIssuedCertificate(t, leaf(t, now, 1, nil), nil)
+	rootB := testIssuedCertificate(t, leaf(t, now, 2, nil), nil)
+	old := testIssuedCertificate(t, leaf(t, now, 3, nil), &rootA)
+	sameCA := testIssuedCertificate(t, leaf(t, now, 4, nil), &rootA)
+	newCA := testIssuedCertificate(t, leaf(t, now, 5, nil), &rootB)
+	const image = "registry.example/ncp@sha256:5ca787032f6ce20ecbd425643e82259e059d91798cffe672ce9a9f7bdaca4e64"
+	t.Setenv(operatortypes.NcpImageEnv, image)
+	t.Setenv("NDC_RELOAD_NCP_IMAGES", image)
+
+	for _, test := range []struct {
+		name, mode      string
+		replacement     fixture
+		switchToRollout bool
+		wantReason      string
+	}{
+		{"same CA live", "auto", sameCA, false, "PropagationPending"},
+		{"new CA live", "reload", newCA, false, "PropagationPending"},
+		{"same CA rollout", "rollout", sameCA, false, "UnsupportedTrustMode"},
+		{"new CA rollout", "rollout", newCA, false, "UnsupportedTrustMode"},
+		{"mode changes before commit", "auto", sameCA, true, "PersistFailed"},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c, kube, key, probe := setupController(t, old.pem)
+			manager, vip := "https://manager.example:443", "https://vip.example:443"
+			configKey := types.NamespacedName{Namespace: key.Namespace, Name: operatortypes.ConfigMapName}
+			setMode := func(mode string) {
+				t.Helper()
+				config := &corev1.ConfigMap{}
+				if err := kube.Get(ctx, configKey, config); err != nil {
+					t.Fatal(err)
+				}
+				config.Data[operatortypes.ConfigMapDataKey] = "[operator]\nndc_enabled=true\nndc_ncp_reload_mode=" +
+					mode + "\n[nsx_v3]\nnsx_api_managers=manager.example,vip.example\n"
+				if err := kube.Update(ctx, config); err != nil {
+					t.Fatal(err)
+				}
+			}
+			setMode(test.mode)
+			probe.peers[manager], probe.peers[vip] = old, old
+			c.reconcile(ctx)
+			before := getSecret(t, ctx, kube, key)
+			probe.peers[manager] = test.replacement
+			probe.jwts[manager] = notification(t, now, old, test.replacement)
+			if test.switchToRollout {
+				probe.beforeVerified = func() { setMode("rollout") }
+			}
+			status, _, changed, _ := c.reconcile(ctx)
+			if status.Reason != test.wantReason || changed != (test.wantReason == "PropagationPending") {
+				t.Fatalf("unexpected transition: %+v, changed=%t", status, changed)
+			}
+			after := getSecret(t, ctx, kube, key)
+			if !changed {
+				if before.ResourceVersion != after.ResourceVersion {
+					t.Fatal("unsupported candidate was written")
+				}
+				return
+			}
+			certs, err := parseCertificates(after.Data[TrustKey])
+			if err != nil || len(certs) != 2 || findLeaf(certs, TrustDigest(test.replacement.cert.Raw)) == nil {
+				t.Fatalf("replacement and VIP leaf must both be present: %v", err)
+			}
+		})
+	}
+}
+
+func testIssuedCertificate(t *testing.T, subject fixture, issuer *fixture) fixture {
+	t.Helper()
+	template := *subject.cert
+	if issuer == nil {
+		template.IsCA = true
+		template.KeyUsage = x509.KeyUsageCertSign
+		template.ExtKeyUsage = nil
+		template.Subject = pkix.Name{CommonName: template.SerialNumber.String()}
+		issuer = &fixture{key: subject.key, cert: &template}
+	}
+	der, err := x509.CreateCertificate(rand.Reader, &template, issuer.cert, &subject.key.PublicKey, issuer.key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject.cert, err = x509.ParseCertificate(der)
+	if err != nil {
+		t.Fatal(err)
+	}
+	subject.pem = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der})
+	return subject
+}
+
 func TestCanonicalEndpoints(t *testing.T) {
 	actual, err := ParseEndpoints(" HTTPS://MANAGER.Example/, [2001:0db8::1]:444 ")
 	if err != nil || strings.Join(actual, ",") != "https://manager.example:443,https://[2001:db8::1]:444" {
@@ -350,6 +504,14 @@ func TestCanonicalEndpoints(t *testing.T) {
 		if _, err := ParseEndpoints(invalid); err == nil {
 			t.Fatalf("accepted invalid endpoint %s", invalid)
 		}
+	}
+}
+
+func TestEndpointErrorIdentifiesEntryWithoutCredentials(t *testing.T) {
+	_, err := ParseEndpoints("manager.example,https://test-user:test-password@vip.example")
+	if err == nil || !strings.Contains(err.Error(), "nsx_api_managers entry 2") ||
+		strings.Contains(err.Error(), "test-user") || strings.Contains(err.Error(), "test-password") {
+		t.Fatalf("unexpected validation error: %v", err)
 	}
 }
 

@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -53,8 +54,18 @@ func newNetworkProbe() *networkProbe {
 	}}
 }
 
+// notificationURL omits the default HTTPS port so the Host header carries only
+// the host name. NSX resolves that header to select the node or VIP
+// certificate, and fails with HTTP 500 when it includes ":443".
+func notificationURL(endpoint string) string {
+	if host, found := strings.CutSuffix(endpoint, ":443"); found {
+		return host + notificationPath
+	}
+	return endpoint + notificationPath
+}
+
 func (p *networkProbe) Notification(ctx context.Context, endpoint string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint+notificationPath, nil)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, notificationURL(endpoint), nil)
 	if err != nil || req.URL.Scheme != "https" || req.URL.User != nil {
 		return "", errProbeFailed
 	}

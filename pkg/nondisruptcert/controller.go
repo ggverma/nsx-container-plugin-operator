@@ -10,6 +10,8 @@ import (
 	"errors"
 	"fmt"
 	"math/rand/v2"
+	"os"
+	"strings"
 	"time"
 
 	operatortypes "github.com/vmware/nsx-container-plugin-operator/pkg/types"
@@ -33,29 +35,59 @@ type Options struct {
 	ReloadMode string
 }
 
-func ReadOptions(config *ini.File) (Options, error) {
+// Enabled reads the feature switch independently of the rotation options.
+func Enabled(config *ini.File) (bool, error) {
 	section := config.Section("operator")
-	enabled := false
-	var err error
-	if section.HasKey("ndc_enabled") {
-		enabled, err = section.Key("ndc_enabled").Bool()
-		if err != nil {
-			return Options{}, errors.New("invalid ndc_enabled option")
-		}
+	if !section.HasKey("ndc_enabled") {
+		return false, nil
 	}
+	enabled, err := section.Key("ndc_enabled").Bool()
+	if err != nil {
+		return false, errors.New("ndc_enabled must be a boolean")
+	}
+	return enabled, nil
+}
+
+func ReadOptions(config *ini.File) (Options, error) {
+	enabled, err := Enabled(config)
+	if err != nil {
+		return Options{}, err
+	}
+	if !enabled {
+		return Options{Interval: defaultInterval}, nil
+	}
+
+	section := config.Section("operator")
 	interval := defaultInterval
 	if section.HasKey("ndc_poll_interval") {
 		seconds, err := section.Key("ndc_poll_interval").Int()
 		if err != nil || seconds <= 0 || seconds > 86400 {
-			return Options{}, errors.New("invalid NDC poll interval")
+			return Options{}, errors.New("ndc_poll_interval must be an integer between 1 and 86400")
 		}
 		interval = time.Duration(seconds) * time.Second
 	}
 	mode := section.Key("ndc_ncp_reload_mode").MustString("auto")
 	if mode != "auto" && mode != "reload" && mode != "rollout" {
-		return Options{}, errors.New("invalid NDC NCP reload mode")
+		return Options{}, errors.New("ndc_ncp_reload_mode must be one of auto, reload, rollout")
 	}
 	return Options{Enabled: enabled, Interval: interval, ReloadMode: mode}, nil
+}
+
+// NCPReloadMode reports whether the configured NCP image can consume a live
+// trust update and whether a requested reload fell back to rollout.
+func NCPReloadMode(mode string) (live, rejected bool) {
+	if mode == "rollout" {
+		return false, false
+	}
+	image := os.Getenv(operatortypes.NcpImageEnv)
+	if strings.Contains(image, "@sha256:") {
+		for _, certified := range strings.Split(os.Getenv("NDC_RELOAD_NCP_IMAGES"), ",") {
+			if strings.TrimSpace(certified) == image {
+				return true, false
+			}
+		}
+	}
+	return false, mode == "reload"
 }
 
 type Status struct {
@@ -67,9 +99,10 @@ type Status struct {
 }
 
 type settings struct {
-	options   Options
-	endpoints []string
-	supported bool
+	options    Options
+	endpoints  []string
+	supported  bool
+	liveReload bool
 }
 
 type secretWriter interface {
@@ -97,8 +130,6 @@ func New(reader client.Reader, writer secretWriter, namespace string, report fun
 		now: time.Now, jitter: func() time.Duration { return rand.N(maxJitter + 1) },
 		wake: make(chan struct{}, 1), report: report}
 }
-
-func (c *Controller) NeedLeaderElection() bool { return true }
 
 func (c *Controller) Wake() {
 	select {
@@ -174,6 +205,7 @@ func (c *Controller) config(ctx context.Context) (settings, error) {
 			return config, nil
 		}
 	}
+	config.liveReload, _ = NCPReloadMode(options.ReloadMode)
 	config.endpoints, err = ParseEndpoints(section.Key("nsx_api_managers").String())
 	return config, err
 }
@@ -299,7 +331,7 @@ func (c *Controller) reconcile(ctx context.Context) (status Status, interval tim
 			transient = true
 			continue
 		}
-		if !supportedNCPChain(leaf, peers[1:], certs, endpointHost(endpoint), c.now()) {
+		if !config.liveReload && !supportedNCPChain(leaf, peers[1:], certs, endpointHost(endpoint), c.now()) {
 			setIssue("UnsupportedTrustMode", endpoint, !healthy[endpoint])
 			continue
 		}
@@ -385,7 +417,7 @@ func selfSigned(cert *x509.Certificate) bool {
 
 func (c *Controller) commit(ctx context.Context, config settings, source *corev1.Secret, bundle, data []byte) error {
 	current, err := c.config(ctx)
-	if err != nil || !current.options.Enabled || !current.supported ||
+	if err != nil || !current.options.Enabled || !current.supported || current.liveReload != config.liveReload ||
 		endpointDigest(current.endpoints) != endpointDigest(config.endpoints) {
 		return errors.New("NDC configuration changed during verification")
 	}

@@ -169,11 +169,13 @@ func (adaptor *ConfigMapOc) validateConfigMap(configmap *corev1.ConfigMap) []err
 		configmap.Data = make(map[string]string)
 	}
 	data := &configmap.Data
-	cfg, err := ini.Load([]byte((*data)[operatortypes.ConfigMapDataKey]))
+	cfg, err := ini.LoadSources(ini.LoadOptions{SpaceBeforeInlineComment: true}, []byte((*data)[operatortypes.ConfigMapDataKey]))
 	if err != nil {
 		errs = append(errs, errors.Wrapf(err, "failed to load ConfigMap"))
 		return errs
 	}
+	_, err = nondisruptcert.ReadOptions(cfg)
+	appendErrorIfNotNil(&errs, err)
 	appendErrorIfNotNil(&errs, validateConfig(cfg, "coe", "cluster"))
 	appendErrorIfNotNil(&errs, validateConfig(cfg, "nsx_v3", "nsx_api_managers"))
 	if cfg.Section("coe").Key("enable_snat").Value() == "True" {
@@ -924,7 +926,7 @@ func FillLbCertCfg(configmap *corev1.ConfigMap, lbSecret *corev1.Secret) error {
 
 // configureTrustReload sets the NCP option only for a certified image. The
 // release manifest can provide its tested, immutable image references.
-func configureTrustReload(configMap *corev1.ConfigMap, source *corev1.Secret, operatorCanRunNDC bool) (enabled, live, rejected bool, err error) {
+func configureTrustReload(configMap *corev1.ConfigMap, source *corev1.Secret) (enabled, live, rejected bool, err error) {
 	config, err := ini.LoadSources(ini.LoadOptions{SpaceBeforeInlineComment: true}, []byte(configMap.Data[operatortypes.ConfigMapDataKey]))
 	if err != nil {
 		return false, false, false, err
@@ -936,19 +938,9 @@ func configureTrustReload(configMap *corev1.ConfigMap, source *corev1.Secret, op
 	nsx := config.Section("nsx_v3")
 	nsx.DeleteKey("trust_reload_enabled")
 	enabled = options.Enabled && !(nsx.HasKey("insecure") && nsx.Key("insecure").MustBool(false))
-	image := os.Getenv(operatortypes.NcpImageEnv)
-	supported := false
-	if strings.Contains(image, "@sha256:") {
-		for _, certified := range strings.Split(os.Getenv("NDC_RELOAD_NCP_IMAGES"), ",") {
-			if strings.TrimSpace(certified) == image {
-				supported = true
-				break
-			}
-		}
-	}
-	rejected = enabled && options.ReloadMode == "reload" && !supported
-	live = enabled && operatorCanRunNDC && supported && options.ReloadMode != "rollout" &&
-		source != nil && len(source.Data[nondisruptcert.TrustKey]) > 0
+	reload, forcedFallback := nondisruptcert.NCPReloadMode(options.ReloadMode)
+	rejected = enabled && forcedFallback
+	live = enabled && reload && source != nil && len(source.Data[nondisruptcert.TrustKey]) > 0
 	if live {
 		nsx.Key("trust_reload_enabled").SetValue("true")
 	}

@@ -16,7 +16,7 @@ import (
 var AddToManagerFuncs []func(manager.Manager, *statusmanager.StatusManager, *sharedinfo.SharedInfo) error
 
 // AddToManager adds all Controllers to the Manager
-func AddToManager(m manager.Manager, operatorNamespace string, leaderElect bool) error {
+func AddToManager(m manager.Manager, operatorNamespace string) error {
 	if operatorNamespace == "" {
 		operatorNamespace = operatortypes.OperatorNamespace
 	}
@@ -25,7 +25,7 @@ func AddToManager(m manager.Manager, operatorNamespace string, leaderElect bool)
 		return err
 	}
 	s := statusmanager.New(m.GetClient(), m.GetRESTMapper(), "nsx-ncp", operatorversion.Version, operatorNamespace, sharedInfo)
-	if leaderElect && sharedInfo.AdaptorName == "openshift4" {
+	if sharedInfo.AdaptorName == "openshift4" {
 		ndc := nondisruptcert.New(m.GetAPIReader(), m.GetClient(), operatorNamespace, s.SetNDCStatus)
 		sharedInfo.RequestNDCProbe = ndc.Wake
 		if err := m.Add(ndc); err != nil {

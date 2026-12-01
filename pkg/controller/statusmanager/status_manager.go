@@ -332,11 +332,47 @@ func (status *StatusManager) setNcpInstallCrdStatus(operatorNamespace string, co
 	return err
 }
 
+const ndcCondition = "NSXCertificateRotationReady"
+
+func (status *StatusManager) clearNDCStatus() {
+	ctx := context.TODO()
+	coKey := types.NamespacedName{Name: status.name}
+	installKey := types.NamespacedName{Namespace: status.OperatorNamespace, Name: operatortypes.NcpInstallCRDName}
+	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		co := &configv1.ClusterOperator{}
+		if err := status.client.Get(ctx, coKey, co); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if !v1helpers.RemoveStatusCondition(&co.Status.Conditions, ndcCondition) {
+			return nil
+		}
+		return status.client.Status().Update(ctx, co)
+	}); err != nil {
+		log.Error(err, "Failed to clear the NDC condition on ClusterOperator")
+	}
+	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		install := &operatorv1.NcpInstall{}
+		if err := status.client.Get(ctx, installKey, install); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if !v1helpers.RemoveStatusCondition(&install.Status.Conditions, ndcCondition) {
+			return nil
+		}
+		return status.client.Status().Update(ctx, install)
+	}); err != nil {
+		log.Error(err, "Failed to clear the NDC condition on NcpInstall")
+	}
+}
+
 // SetNDCStatus publishes an independent condition; routing and configuration
 // controllers continue to own their existing OpenShift conditions.
 func (status *StatusManager) SetNDCStatus(observation nondisruptcert.Status) {
 	status.Lock()
 	defer status.Unlock()
+	if observation.Reason == "Disabled" {
+		status.clearNDCStatus()
+		return
+	}
 	message := fmt.Sprintf("generation=%s", observation.Generation)
 	if observation.Endpoint != "" {
 		message += " endpoint=" + observation.Endpoint
@@ -353,7 +389,7 @@ func (status *StatusManager) SetNDCStatus(observation nondisruptcert.Status) {
 		message += " Downstream trust matches. Check each NCP replica for reload status."
 	}
 	status.set(status, false, configv1.ClusterOperatorStatusCondition{
-		Type: "NSXCertificateRotationReady", Status: conditionStatus,
+		Type: ndcCondition, Status: conditionStatus,
 		Reason: observation.Reason, Message: message,
 	})
 }

@@ -8,16 +8,25 @@ import (
 	"os"
 	"testing"
 
+	configv1 "github.com/openshift/api/config/v1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	operatorv1 "github.com/vmware/nsx-container-plugin-operator/pkg/apis/operator/v1"
+	"github.com/vmware/nsx-container-plugin-operator/pkg/controller/sharedinfo"
+	"github.com/vmware/nsx-container-plugin-operator/pkg/controller/statusmanager"
 	operatortypes "github.com/vmware/nsx-container-plugin-operator/pkg/types"
+	v1helpers "github.com/vmware/nsx-container-plugin-operator/pkg/util/k8s"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 )
 
 func TestConfigMapController_deleteExistingPods(t *testing.T) {
@@ -527,4 +536,58 @@ func TestTrustSecretObjectsRequiresRenderedDownstreamSecret(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, selected, 1)
 	assert.Same(t, downstream, selected[0])
+}
+
+func TestEnabledNDCMissingSourceDegradesBeforeApply(t *testing.T) {
+	ctx := context.Background()
+	const namespace = "operator-namespace"
+	co := &configv1.ClusterOperator{ObjectMeta: metav1.ObjectMeta{Name: "nsx-ncp"}}
+	install := &operatorv1.NcpInstall{ObjectMeta: metav1.ObjectMeta{
+		Name: operatortypes.NcpInstallCRDName, Namespace: namespace,
+	}}
+	config := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{
+		Name: operatortypes.ConfigMapName, Namespace: namespace,
+	}, Data: map[string]string{operatortypes.ConfigMapDataKey: `[coe]
+cluster = test
+adaptor = openshift4
+enable_snat = False
+[nsx_v3]
+nsx_api_managers = manager.example
+tier0_gateway = t0
+[operator]
+ndc_enabled = true
+[nsx_node_agent]
+mtu = 1500
+[k8s]
+[ha]
+`}}
+	network := &configv1.Network{ObjectMeta: metav1.ObjectMeta{Name: operatortypes.NetworkCRDName},
+		Spec: configv1.NetworkSpec{
+			NetworkType:    operatortypes.NetworkType,
+			ClusterNetwork: []configv1.ClusterNetworkEntry{{CIDR: "10.0.0.0/16", HostPrefix: 24}},
+			ServiceNetwork: []string{"172.30.0.0/16"},
+		},
+	}
+	schema := runtime.NewScheme()
+	require.NoError(t, corev1.AddToScheme(schema))
+	require.NoError(t, configv1.AddToScheme(schema))
+	require.NoError(t, operatorv1.SchemeBuilder.AddToScheme(schema))
+	kube := fake.NewClientBuilder().WithScheme(schema).WithObjects(co, install, config, network).
+		WithStatusSubresource(co, install).WithInterceptorFuncs(interceptor.Funcs{
+		Apply: func(context.Context, client.WithWatch, runtime.ApplyConfiguration, ...client.ApplyOption) error {
+			t.Fatal("must not apply objects when the authoritative Secret is missing")
+			return nil
+		},
+	}).Build()
+	info := &sharedinfo.SharedInfo{AdaptorName: "openshift4"}
+	r := &ReconcileConfigMap{client: kube, reader: kube, scheme: schema, sharedInfo: info, Adaptor: &ConfigMapOc{}}
+	r.status = statusmanager.New(kube, &statusmanager.FakeRESTMapper{}, co.Name, "1.2.3", namespace, info)
+	_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: client.ObjectKeyFromObject(config)})
+	require.NoError(t, err)
+	require.NoError(t, kube.Get(ctx, client.ObjectKeyFromObject(co), co))
+	degraded := v1helpers.FindStatusCondition(co.Status.Conditions, configv1.OperatorDegraded)
+	require.NotNil(t, degraded)
+	assert.Equal(t, configv1.ConditionTrue, degraded.Status)
+	assert.Equal(t, "NDCSourceMissing", degraded.Reason)
+	assert.Contains(t, degraded.Message, namespace+"/"+operatortypes.NsxSecret)
 }

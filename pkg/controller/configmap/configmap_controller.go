@@ -354,7 +354,7 @@ func (r *ReconcileConfigMap) Reconcile(ctx context.Context, request reconcile.Re
 	rolloutGeneration := ""
 	if r.sharedInfo.AdaptorName == "openshift4" {
 		var reloadRejected bool
-		ndcEnabled, liveReload, reloadRejected, err = configureTrustReload(instance, opNsxSecret, r.sharedInfo.RequestNDCProbe != nil)
+		ndcEnabled, liveReload, reloadRejected, err = configureTrustReload(instance, opNsxSecret)
 		if err != nil {
 			return reconcile.Result{}, err
 		}
@@ -364,6 +364,9 @@ func (r *ReconcileConfigMap) Reconcile(ctx context.Context, request reconcile.Re
 		if ndcEnabled && opNsxSecret == nil {
 			// A source deletion requires administrative recovery. Leave the
 			// last downstream generation in place until a new source exists.
+			r.status.SetDegraded(statusmanager.OperatorConfig, "NDCSourceMissing",
+				fmt.Sprintf("ndc_enabled is true but Secret %s/%s is missing. Restore tls.ca and the NSX credentials to resume configuration updates.",
+					watchedNamespace, operatortypes.NsxSecret))
 			return reconcile.Result{}, nil
 		}
 		if ndcEnabled && !liveReload && len(opNsxSecret.Data[nondisruptcert.TrustKey]) > 0 {

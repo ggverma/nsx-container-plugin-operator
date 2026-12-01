@@ -12,7 +12,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net/http"
-	"net/url"
 
 	"github.com/pkg/errors"
 	"github.com/sirupsen/logrus"
@@ -291,6 +290,11 @@ func getConnectorTLSConfig(insecure bool, certData, keyData, caData []byte) (*tl
 	return tlsConfig, nil
 }
 
+// managerHost removes the scheme and default port from a canonical NDC endpoint.
+func managerHost(endpoint string) string {
+	return strings.TrimSuffix(strings.TrimPrefix(endpoint, "https://"), ":443")
+}
+
 func (r *ReconcileNode) createNsxClients(ctx context.Context) (*NsxClients, error) {
 	namespace := r.status.OperatorNamespace
 	if namespace == "" {
@@ -305,16 +309,15 @@ func (r *ReconcileNode) createNsxClients(ctx context.Context) (*NsxClients, erro
 		return nil, err
 	}
 	nsx := cfg.Section("nsx_v3")
-	options, err := nondisruptcert.ReadOptions(cfg)
-	if err != nil {
-		return nil, err
-	}
+	// ConfigMap reconciliation reports an invalid feature switch. Tagging
+	// can still run using the normal authentication and TLS settings.
+	ndcEnabled, _ := nondisruptcert.Enabled(cfg)
 	// Node tagging uses one manager; validate the same endpoint set as NDC.
 	managers, err := nondisruptcert.ParseEndpoints(nsx.Key("nsx_api_managers").Value())
 	if err != nil {
 		return nil, err
 	}
-	endpoint, _ := url.Parse(managers[0])
+	host := managerHost(managers[0])
 	user := nsx.Key("nsx_api_user").Value()
 	password := nsx.Key("nsx_api_password").Value()
 	insecure := nsx.Key("insecure").MustBool(false)
@@ -325,7 +328,7 @@ func (r *ReconcileNode) createNsxClients(ctx context.Context) (*NsxClients, erro
 	if err != nil && !k8serrors.IsNotFound(err) {
 		return nil, err
 	}
-	if k8serrors.IsNotFound(err) && options.Enabled {
+	if k8serrors.IsNotFound(err) && ndcEnabled {
 		return nil, errors.New("NSX source Secret missing")
 	}
 	certData, keyData, caData := source.Data["tls.crt"], source.Data["tls.key"], source.Data[nondisruptcert.TrustKey]
@@ -349,18 +352,18 @@ func (r *ReconcileNode) createNsxClients(ctx context.Context) (*NsxClients, erro
 		TLSClientConfig: tlsConfig,
 	}
 	httpClient := &http.Client{Transport: transport}
-	if wake := r.sharedInfo.RequestNDCProbe; wake != nil && !insecure && options.Enabled {
+	if wake := r.sharedInfo.RequestNDCProbe; wake != nil && !insecure && ndcEnabled {
 		httpClient.Transport = &nsxTransport{Transport: transport, requestProbe: wake}
 	}
 	nsxClients.PolicyHTTPClient = httpClient
-	connector := policyclient.NewRestConnector("https://"+endpoint.Host, *httpClient)
+	connector := policyclient.NewRestConnector("https://"+host, *httpClient)
 	if nsxClients.PolicySecurityContext != nil {
 		connector.SetSecurityContext(nsxClients.PolicySecurityContext)
 	}
 	nsxClients.PolicyConnector = connector
 	nsxClients.ManagerClient, err = nsxt.NewAPIClient(&nsxt.Configuration{
-		Host:                 endpoint.Host,
-		BasePath:             "https://" + endpoint.Host + "/api/v1",
+		Host:                 host,
+		BasePath:             "https://" + host + "/api/v1",
 		UserName:             user,
 		Password:             password,
 		ClientAuthCertString: string(certData),
